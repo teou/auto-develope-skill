@@ -1,4 +1,4 @@
 interface:
   display_name: "三角色研发交付"
-  short_description: "架构师设计、研发实现并测试、评审人独立验收，发现问题就迭代重审"
-  default_prompt: "用 $dev-triad 完成这个需求，独立设计、开发测试和评审，直到满足交付条件。"
+  short_description: "先评设计，重要架构决定与用户确认后实施，按证据修复并独立验收"
+  default_prompt: "用 $dev-triad 交付这个需求。先评审设计，重要架构取舍先和我讨论确认，再实施、测试和独立验收。"
