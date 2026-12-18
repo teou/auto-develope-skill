@@ -73,14 +73,14 @@ def fingerprint(project, folder, history):
             content = file_hash.digest()
         add(digest, name, str(mode).encode() + b"/" + content)
     add(digest, "round", folder.name.encode())
+    rulings = folder.parent / "decisions.md"
+    if rulings.exists():
+        add(digest, rulings.name, rulings.read_bytes())
     for path in (folder.parent / "request.md", folder.parent / "charter.md",
                  folder / "design.md", folder / "design-review.md", folder / "build.md"):
         read(path)
         add(digest, path.name, path.read_bytes())
-    for path in history + [folder]:
-        note = path / "reassessment.md"
-        if note.exists():
-            add(digest, path.name + "/reassessment.md", note.read_bytes())
+    add(digest, "design.sha256", (folder / "design.sha256").read_bytes())
     for old in history:
         for name in ("design.sha256", "candidate.txt", "review.sha256", "final.sha256", "block.md"):
             if (old / name).is_file():
@@ -150,6 +150,7 @@ def decisions(ledger):
     entries = re.split(r"(?m)^## ", read(ledger))[1:]
     require(entries, "缺少重要决定记录")
     records = {}
+    replacements = {}
     for entry in entries:
         header, *lines = entry.strip().splitlines()
         match = re.fullmatch(r"(A-[1-9][0-9]*) (已确认|待确认|已否决|已替代)", header)
@@ -157,23 +158,37 @@ def decisions(ledger):
         key, status = match.groups()
         require(key not in records, f"架构决定重复 {key}")
         require(status != "待确认", f"{key} 尚待用户确认，不能实施")
-        if status == "已确认":
+        if status in ("已确认", "已替代"):
             for field in ("方案", "适用范围", "取舍", "用户依据", "重开条件"):
                 values = [line[len(field):].strip() for line in lines
                           if line.startswith(field + " ")]
                 require(len(values) == 1 and values[0], f"{key} 需要一条明确的{field}")
-        elif status == "已替代":
-            require(any(line.startswith("变更依据 ") and line[5:].strip() for line in lines),
-                    f"{key} 缺少用户同意替换的变更依据")
+        if status == "已替代":
+            changes = [line[5:].strip() for line in lines if line.startswith("变更依据 ")]
+            require(len(changes) == 1 and changes[0], f"{key} 需要一条变更依据")
+            targets = re.findall(r"A-[0-9]+", changes[0])
+            require(len(targets) == 1 and changes[0] != targets[0],
+                    f"{key} 变更依据应注明用户答复、原因和唯一的新编号")
+            replacements[key] = targets[0]
         records[key] = (status, lines)
+    for key in replacements:
+        seen = set()
+        target = key
+        while target in replacements:
+            require(target not in seen, f"{key} 替代关系循环")
+            seen.add(target)
+            target = replacements[target]
+        require(target in records and records[target][0] == "已确认",
+                f"{key} 替代决定 {target} 不存在或未经确认")
     return records
 
 
 def design_hash(folder):
     paths = [folder / "design.md", folder / "design-review.md"]
-    ledger = folder / "architecture_decisions.md"
-    if ledger.exists():
-        paths.append(ledger)
+    paths.extend(retained(folder, "design-review.md"))
+    for name in ("architecture_decisions.md", "reassessment.md"):
+        if (folder / name).exists():
+            paths.append(folder / name)
     return digest_files(folder, paths)
 
 
@@ -203,6 +218,8 @@ def architecture(folder, history):
                 if records[key] != record:
                     require(record[0] == "已确认" and records[key][0] == "已替代",
                             f"{key} 不能沿用原编号改写选择，请保留原决定并记录新编号")
+                    original = [line for line in records[key][1] if not line.startswith("变更依据 ")]
+                    require(record[1] == original, f"{key} 已替代也须保留原决定全文")
             break
     return design_hash(folder)
 
@@ -221,10 +238,10 @@ def scope(folder, freeze):
     if freeze:
         require(number(folder) == 1 and not (folder / "candidate.txt").exists(),
                 "只能在第一轮开发前固定目标")
-        write_once(stamp, current)
-    require(stamp.exists() and read(stamp) == current,
-            "未固定目标或需求、验收标准已变。请核对 freeze 记录和变更授权")
-    return required | principles
+    else:
+        require(stamp.exists() and read(stamp) == current,
+                "未固定目标或需求、验收标准已变。请核对 freeze 记录和变更授权")
+    return required | principles, current
 
 
 def retained(folder, name):
@@ -234,7 +251,9 @@ def retained(folder, name):
 def recover(files, known):
     for path in files:
         # An interrupted writer may only have created an empty draft.
-        known.update(ids(path.read_text(encoding="utf-8-sig"), "F", path))
+        draft = path.read_text(encoding="utf-8-sig")
+        for prefix in ("F", "G"):
+            known.update(ids(draft, prefix, path))
 
 
 def review(folder, known, required, final, current):
@@ -247,13 +266,11 @@ def review(folder, known, required, final, current):
     data = json.loads(read(verdict), object_pairs_hook=unique)
     require(isinstance(data, dict) and set(data) == {
         "candidate", "decision", "verified", "independent", "open", "closed",
-        "gaps", "complete"}, f"核对 {verdict.name} 字段")
+        "pending", "gaps", "complete"}, f"核对 {verdict.name} 字段")
     require(data["candidate"] == read(folder / "candidate.txt"), "评审版本不一致")
-    for key in ("verified", "closed"):
+    for key in ("verified", "closed", "pending", "gaps"):
         require(isinstance(data[key], dict) and all(map(evidence, data[key].values())),
                 f"{key} 缺少证据")
-    require(isinstance(data["gaps"], list) and all(map(evidence, data["gaps"])),
-            "gaps 格式错误")
     require(isinstance(data["open"], dict), "open 必须按问题编号列明证据")
     for key, item in data["open"].items():
         require(isinstance(item, dict) and item.get("kind") in ("design", "implementation"),
@@ -261,9 +278,16 @@ def review(folder, known, required, final, current):
         for field in ("rule", "trigger", "impact", "evidence", "cause", "retest"):
             require(evidence(item.get(field)), f"{key} 缺少 {field}")
     active, closed = set(data["open"]), set(data["closed"])
-    require(active == ids(read(report), "F", report), "未解决问题与报告编号不一致")
-    require(closed == known - active,
-            f"历史问题遗漏或关闭编号无效，核对 {sorted(closed ^ (known - active))}")
+    pending, gaps = set(data["pending"]), set(data["gaps"])
+    body = read(report)
+    require(active == ids(body, "F", report), "待修问题与报告编号不一致")
+    require(gaps == ids(body, "G", report), "必要验证缺口与报告编号不一致")
+    require(pending <= known and all(key.startswith("F-") for key in pending),
+            "pending 只能列历史问题 F 的待验证原因")
+    require(not active & pending, "同一问题不能同时要求修改和等待验证")
+    expected = known - active - pending - gaps
+    require(closed == expected,
+            f"历史问题或缺口遗漏、重复或关闭编号无效，核对 {sorted(closed ^ expected)}")
     verified = set(data["verified"])
     require(verified <= required, "出现目标外的验收或原则编号")
     require(type(data["complete"]) is bool and evidence(data["independent"]),
@@ -271,9 +295,10 @@ def review(folder, known, required, final, current):
     decision = data["decision"]
     if active:
         require(decision == "CHANGES_REQUIRED", "存在未解决问题，按原因分派修复")
-    elif data["gaps"] or not data["complete"] or verified != required:
-        require(decision == "BLOCKED" and data["gaps"], "有验收或验证缺口，不得通过")
+    elif pending or gaps:
+        require(decision == "BLOCKED", "有待验证问题或必要缺口，先补证，不得通过")
     else:
+        require(data["complete"] and verified == required, "检查未完成，须列明原因和必要验证缺口")
         require(decision == ("PASS" if final else "READY"), "普通评审只能 READY，最终验收才可 PASS")
 
     # Lock the actual review separately, since it does not exist at seal time.
@@ -285,15 +310,15 @@ def review(folder, known, required, final, current):
         write_once(stamp, signature)
     require(stamp.exists() and read(stamp) == signature,
             f"{report.name} 未核对或已核对的评审材料发生变化")
-    known.update(active)
-    return decision, active
+    known.update(active | gaps)
+    return decision, data["open"]
 
 
 def outcome(folder, known, required, current):
     """Carry all prior findings, including drafts from interrupted reviews."""
     started = any((folder / n).exists() for n in ("review.md", "verdict.json", "review.sha256"))
     final = any((folder / n).exists() for n in ("final.md", "final.json", "final.sha256"))
-    decision, active = None, set()
+    decision, active = None, {}
     if started:
         if final:
             require((folder / "review.sha256").exists(), "最终验收前须先核对普通评审")
@@ -313,30 +338,71 @@ def outcome(folder, known, required, current):
     return decision, active
 
 
+def normalized(value):
+    return "".join(value.split()).casefold()
+
+
+class Rework:
+    """Count actual returns, never a pause for verification or a repeated check."""
+    def __init__(self):
+        self.count = 0
+        self.seen = set()
+        self.attempts = set()
+        self.due = False
+
+    def reject(self, reasons):
+        self.count += 1
+        if self.seen.intersection(reasons) or self.count >= 3:
+            self.due = True
+        self.seen.update(reasons)
+
+    def record(self, folder, decision, active):
+        if active:
+            causes = {("cause", normalized(item["cause"])) for item in active.values()}
+            self.reject(set(active) | causes)
+        elif decision == "PASS":
+            self.due = True  # Reopening a completed review needs new grounds.
+        elif decision in (None, "READY"):
+            reason = read(folder / "block.md")
+            if reason.startswith("NEEDS_DESIGN"):
+                self.reject({("developer", normalized(reason))})
+
+    def before_build(self, folder):
+        for path in retained(folder, "design-review.md"):
+            text = read(path)
+            if text.splitlines()[0] == "CHANGES_REQUIRED":
+                self.reject({("design", normalized(text))})
+        note = folder / "reassessment.md"
+        require(not self.due or note.exists(),
+                "问题复发、累计三次退回或重开验收，须先在 reassessment.md 复盘")
+        if not note.exists():
+            return
+        lines = read(note).splitlines()
+        fields = {}
+        for label in ("进展", "新依据", "处理办法", "验证办法"):
+            values = [normalized(line[len(label):]) for line in lines
+                      if line.startswith(label + " ")]
+            require(len(values) == 1 and values[0], f"reassessment.md 需要一条{label}")
+            fields[label] = values[0]
+        attempt = (fields["新依据"], fields["验证办法"])
+        require(attempt not in self.attempts,
+                "复盘重复了旧依据和验证办法，暂停相关工作，查明缺少的事实或决定")
+        self.attempts.add(attempt)
+        self.count = 0
+        self.due = False
+
+
 def check_history(history, folder, required):
-    known, rejected = set(), set()
-    rounds = 0
-    rethink = False
+    known, rework = set(), Rework()
     for old in history:
         stamp = old / "design.sha256"
-        if stamp.exists():
-            require(read(stamp) == design_hash(old), f"{old.name} 历史设计或用户决定已变化")
-        if (old / "reassessment.md").exists():
-            read(old / "reassessment.md")
-            rounds, rethink = 0, False
+        require(stamp.exists() and read(stamp) == design_hash(old),
+                f"{old.name} 缺少开发前核对，或历史设计、复盘、用户决定已变化")
+        rework.before_build(old)
         decision, active = outcome(old, known, required, False)
-        if decision == "CHANGES_REQUIRED":
-            rounds += 1
-            if active & rejected or rounds >= 3:
-                rethink = True
-            rejected.update(active)
-        elif decision == "PASS":
-            rounds = 0
-    if rethink:
-        note = folder / "reassessment.md"
-        require(note.exists(), "问题复发或连续三轮退回，先在 reassessment.md 记录原因和新验证办法")
-        read(note)
-    return known, rejected, rounds
+        rework.record(old, decision, active)
+    rework.before_build(folder)
+    return known, rework
 
 
 def main():
@@ -351,11 +417,13 @@ def main():
     history = earlier(folder)
     design_hash = architecture(folder, history)
     preparing = args.action == "freeze"
-    required = scope(folder, preparing and not history)
-    known, rejected, rounds = check_history(history, folder, required)
+    required, scope_hash = scope(folder, preparing and not history)
+    known, rework = check_history(history, folder, required)
     design_stamp = folder / "design.sha256"
     if preparing:
         require(not (folder / "candidate.txt").exists(), "不能在评审后补做开发前核对")
+        if not history:
+            write_once(folder.parent / "scope.sha256", scope_hash)
         write_once(design_stamp, design_hash)
         print("FROZEN")
         return 0
@@ -366,14 +434,17 @@ def main():
     if args.action == "seal":
         require(not any((folder / n).exists() for n in (
             "review.md", "verdict.json", "review.sha256", "final.md", "final.json",
-            "final.sha256", "retained")), "评审已经开始，不能补签")
+            "final.sha256")) and not retained(folder, "review.md") and not retained(folder, "final.md"),
+            "评审已经开始，不能补签")
         write_once(seal, fingerprint_now)
         print(fingerprint_now)
         return 0
     require(read(seal) == fingerprint_now, "候选内容或交接材料已变化，必须重验")
     decision, active = outcome(folder, known, required, True)
-    if active & rejected or (active and rounds >= 2 and not (folder / "reassessment.md").exists()):
-        print("先复盘再继续，下一轮需记录 reassessment.md", file=sys.stderr)
+    if active:
+        rework.record(folder, decision, active)
+        if rework.due:
+            print("先复盘再继续，下一轮需记录 reassessment.md", file=sys.stderr)
     print(decision)
     return {"PASS": 0, "CHANGES_REQUIRED": 1, "BLOCKED": 2, "READY": 4}[decision]
 

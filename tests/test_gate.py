@@ -9,9 +9,9 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/dev-triad/scripts/gate.py"
 
 
-def finding(kind="implementation"):
+def finding(kind="implementation", cause="lost key"):
     return dict(kind=kind, rule="AC-1", trigger="retry", impact="duplicate",
-                cause="lost key", evidence="two rows", retest="one row after retry")
+                cause=cause, evidence="two rows", retest="one row after retry")
 
 
 class Gate(unittest.TestCase):
@@ -57,7 +57,7 @@ class Gate(unittest.TestCase):
             candidate=self.candidate_id,
             decision="PASS" if final else "READY",
             verified={"AC-1": "test1", "AC-2": "test2", "P-1": "one owner"},
-            independent="scenario", open={}, closed={}, gaps=[], complete=True,
+            independent="scenario", open={}, pending={}, closed={}, gaps={}, complete=True,
         )
         d.update(kw)
         md, js = ("final.md", "final.json") if final else ("review.md", "verdict.json")
@@ -99,6 +99,11 @@ class Gate(unittest.TestCase):
 
     APPROVED = ("## A-1 已确认\n方案 本地导出\n适用范围 单机\n取舍 不支持多机\n"
                 "用户依据 练习中的用户消息 2，选择本地导出\n重开条件 需要跨机\n")
+    RETHINK = ("进展 同一请求重启后仍执行两次\n新依据 重启后内存记录丢失\n"
+               "处理办法 删除入口缓存判断，复用持久记录\n验证办法 对比重启前后重复和新请求\n")
+
+    def rethink(self, text=RETHINK):
+        (self.r / "reassessment.md").write_text(text, encoding="utf-8")
 
     def test_material_choice_needs_confirmation_for_each_item(self):
         self.declare("A-1 A-2")
@@ -139,7 +144,7 @@ class Gate(unittest.TestCase):
         self.assertIn("原编号", self.gate(3, "freeze"))
         self.decision(self.APPROVED)
         self.seal()
-        self.verdict("F-2 design", decision="CHANGES_REQUIRED", open={"F-2": finding("design")},
+        self.verdict("F-2 design", decision="CHANGES_REQUIRED", open={"F-2": finding("design", "scope")},
                      closed={"F-1": "ok"})
         self.gate(1)
         self.new(3)
@@ -161,17 +166,43 @@ class Gate(unittest.TestCase):
         self.declare("A-1")
         self.decision(self.APPROVED)
         self.seal()
-        self.verdict(decision="BLOCKED", gaps=["no environment"])
+        self.verdict("G-1 no environment", decision="BLOCKED", gaps={"G-1": "no environment"})
         self.gate(2)
         self.new(2)
         self.declare("A-1")
         self.decision(self.APPROVED)
         self.seal()
-        self.ready()
+        self.ready(closed={"G-1": "replayed"})
         (self.root / "r01/architecture_decisions.md").write_text(
             self.APPROVED.replace("单机", "全公司"), encoding="utf-8")
-        self.verdict(final=True)
+        self.verdict(final=True, closed={"G-1": "replayed"})
         self.gate(3)
+
+    def test_replacement_must_lead_to_a_confirmed_choice_and_keep_original(self):
+        self.declare("A-1")
+        self.decision(self.APPROVED)
+        self.gate(0, "freeze")
+        (self.r / "block.md").write_text("NEEDS_DESIGN new storage")
+        self.new(2)
+        old = self.APPROVED.replace("已确认", "已替代") + "变更依据 用户选择 A-2\n"
+        new = self.APPROVED.replace("A-1", "A-2")
+        for bad in (old, old.replace("A-2", "A-1"), old.replace("A-2", "其他"),
+                    old + new.replace("已确认", "已否决"),
+                    old + old.replace("A-1", "A-2").replace("选择 A-2", "选择 A-1")):
+            self.decision(bad)
+            self.gate(3, "freeze")
+        self.declare("A-2")
+        self.decision(old.replace("单机", "多机") + new)
+        self.assertIn("原决定", self.gate(3, "freeze"))
+        self.decision(old + new)
+        self.gate(0, "freeze")
+        (self.r / "block.md").write_text("NEEDS_DESIGN changed requirement")
+        self.new(3)
+        self.declare("A-3")
+        self.decision(old + new.replace("已确认", "已替代") + "变更依据 用户改选 A-3\n"
+                      + new.replace("A-2", "A-3"))
+        self.seal()
+        self.accept()
 
     def test_no_skipping_independent_acceptance(self):
         self.seal()
@@ -209,6 +240,63 @@ class Gate(unittest.TestCase):
         self.verdict(final=True, closed={"F-1": "unsupported"})
         self.gate(3)
 
+    def test_pending_is_not_a_repeat_rejection_or_a_pass(self):
+        self.seal()
+        self.verdict("F-1 duplicate", decision="CHANGES_REQUIRED", open={"F-1": finding()})
+        self.gate(1)
+        self.new(2)
+        (self.p / "app").write_text("fixed")
+        self.seal()
+        waiting = {"F-1": "need restart to verify fix"}
+        for params in (dict(), dict(decision="BLOCKED", pending={"F-2": "unknown"}),
+                       dict(decision="BLOCKED", closed={"F-1": "ok"}),
+                       dict(report="F-1 still open", decision="CHANGES_REQUIRED", open={"F-1": finding()})):
+            self.verdict(**dict({"pending": waiting}, **params))
+            self.gate(3)
+        self.verdict(decision="BLOCKED", pending=waiting, complete=False)
+        self.assertEqual(self.gate(2), "BLOCKED")
+        self.new(3)
+        self.seal()
+        self.verdict()
+        self.gate(3)
+        self.accept(closed={"F-1": "restart check passed"})
+
+    def test_final_gap_cannot_disappear_or_become_pending_defect(self):
+        self.seal()
+        self.ready()
+        self.verdict("G-1 replay", final=True, decision="BLOCKED",
+                     complete=False, gaps={"G-1": "replay required"})
+        self.gate(2)
+        self.new(2)
+        self.seal()
+        self.verdict()
+        self.gate(3)
+        self.verdict(decision="BLOCKED", pending={"G-1": "not a fix"})
+        self.gate(3)
+        proof = {"G-1": "replay passed"}
+        self.ready(closed=proof)
+        self.verdict(final=True)
+        self.gate(3)
+        self.verdict(final=True, closed=proof)
+        self.gate(0)
+
+    def test_gaps_alongside_real_defects_and_interrupted_review(self):
+        self.seal()
+        self.archive("review.md", "G-1 missing input")
+        self.verdict()
+        self.gate(3)
+        issue = dict(decision="CHANGES_REQUIRED", open={"F-1": finding()},
+                     gaps={"G-1": "input unavailable"}, complete=False)
+        self.verdict("F-1 bug", **issue)
+        self.gate(3)
+        self.verdict("F-1 bug\nG-1 input", **issue)
+        self.gate(1)
+        self.new(2)
+        self.seal()
+        self.verdict(closed={"F-1": "ok"})
+        self.gate(3)
+        self.accept(closed={"F-1": "ok", "G-1": "tested with real input"})
+
     def test_three_rounds_and_final_discovery(self):
         self.seal()
         self.verdict("F-1 bug", decision="CHANGES_REQUIRED", open={"F-1": finding()})
@@ -217,7 +305,7 @@ class Gate(unittest.TestCase):
         self.seal()
         self.ready(closed={"F-1": "retry"})
         self.verdict("F-2 bad spec", final=True, decision="CHANGES_REQUIRED",
-                     open={"F-2": finding("design")}, closed={"F-1": "retry"})
+                     open={"F-2": finding("design", "scope")}, closed={"F-1": "retry"})
         self.gate(1)
         self.new(3)
         self.seal()
@@ -229,8 +317,8 @@ class Gate(unittest.TestCase):
 
     def test_frozen_scope_between_rounds(self):
         self.seal()
-        self.verdict(decision="BLOCKED", verified={"AC-1": "ok"},
-                     complete=False, gaps=["no environment"])
+        self.verdict("G-1 no environment", decision="BLOCKED", verified={"AC-1": "ok"},
+                     complete=False, gaps={"G-1": "no environment"})
         self.assertEqual(self.gate(2), "BLOCKED")
         self.new(2)
         for path, change in [(self.charter, "AC-1 alpha\nP-1 one rule"),
@@ -241,7 +329,7 @@ class Gate(unittest.TestCase):
             self.gate(3, "seal")
             path.write_bytes(previous)
         self.seal()
-        self.accept()
+        self.accept(closed={"G-1": "replayed"})
 
     def test_recurring_problem_requires_new_evidence(self):
         for n in (1, 2):
@@ -252,6 +340,8 @@ class Gate(unittest.TestCase):
         self.assertIn("reassessment.md", self.gate(3, "freeze"))
         note = self.r / "reassessment.md"
         note.write_text("Compare retry before and after restart")
+        self.gate(3, "freeze")
+        self.rethink()
         self.seal()
         self.accept(closed={"F-1": "only one completion in both cases"})
         note.write_text("replaced")
@@ -263,15 +353,73 @@ class Gate(unittest.TestCase):
             self.seal()
             key = f"F-{n}"
             self.verdict(key + " defect", decision="CHANGES_REQUIRED",
-                         open={key: finding()}, closed=closed)
+                         open={key: finding(cause=key + " cause")}, closed=closed)
             self.gate(1)
             closed[key] = "retested"
             self.new(n + 1)
         self.assertIn("reassessment.md", self.gate(3, "freeze"))
-        (self.r / "reassessment.md").write_text("Compare each entry with the same source")
+        self.rethink()
         self.seal()
         self.gate(3)
         self.accept(closed=closed)
+
+    def test_renumbering_final_findings_and_recycling_reassessment(self):
+        closed = {}
+        for n in (1, 2, 3):
+            if n == 3:
+                self.assertIn("reassessment", self.gate(3, "freeze"))
+                self.rethink()
+            self.seal()
+            self.ready(closed=closed)
+            key = f"F-{n}"
+            self.verdict(key + " retry", final=True, decision="CHANGES_REQUIRED",
+                         open={key: finding()}, closed=closed)
+            self.gate(1)
+            closed[key] = "replay"
+            self.new(n + 1)
+        self.rethink(self.RETHINK.replace("同一请求", "本轮请求").replace("内存", "内 存"))
+        self.assertIn("重复", self.gate(3, "freeze"))
+        self.rethink(self.RETHINK.replace("重启后内存记录丢失", "导入入口未写入持久记录"))
+        self.seal()
+        self.accept(closed=closed)
+
+    def test_developer_design_returns_count_before_review(self):
+        for n in (1, 2, 3):
+            self.gate(0, "freeze")
+            (self.r / "block.md").write_text(f"NEEDS_DESIGN: conflict {n}")
+            self.new(n + 1)
+        self.assertIn("reassessment", self.gate(3, "freeze"))
+        self.rethink()
+        self.seal()
+        self.accept()
+
+    def test_design_review_returns_before_first_freeze(self):
+        for n in (1, 2):
+            path = self.r / "retained" / str(n)
+            path.mkdir(parents=True)
+            (path / "design-review.md").write_text("CHANGES_REQUIRED\nsame reason")
+        self.assertIn("reassessment", self.gate(3, "freeze"))
+        self.assertFalse((self.root / "scope.sha256").exists())
+        self.rethink()
+        self.gate(0, "freeze")
+        self.rethink(self.RETHINK.replace("入口", "外部"))
+        self.gate(3, "seal")
+        self.rethink()
+        self.candidate_id = self.gate(0, "seal")
+        self.accept()
+
+    def test_pass_is_bound_to_rulings_and_cannot_be_reopened_by_default(self):
+        path = self.root / "decisions.md"
+        path.write_text("only X")
+        self.seal()
+        self.accept()
+        path.write_text("allow Y")
+        self.gate(3)
+        self.new(2)
+        self.assertIn("reassessment", self.gate(3, "freeze"))
+        self.rethink()
+        self.seal()
+        self.accept()
 
     def archive(self, name, text):
         dest = self.r / "retained" / ("interrupted-" + Path(name).stem)
