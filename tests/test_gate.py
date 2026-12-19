@@ -1,3 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -5,8 +8,12 @@ import subprocess as sp
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/dev-triad/scripts/gate.py"
+SPEC = importlib.util.spec_from_file_location("gate", SCRIPT)
+gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gate)
 
 
 def finding(kind="implementation", cause="lost key"):
@@ -34,18 +41,27 @@ class Gate(unittest.TestCase):
         self.declare("NONE")
 
     def declare(self, decisions, reviewed=None):
-        (self.r / "design.md").write_text(f"ARCH {decisions}\nspec")
+        (self.r / "design.md").write_text(f"ARCH {decisions}\nspec\nC-1 retry leaves one row")
         (self.r / "design-review.md").write_text(
             f"DESIGN_OK\nARCH {reviewed or decisions}\nchecked both paths")
-        (self.r / "build.md").write_text("tests")
+        structure = "" if decisions == "NONE" else "\n结构复核 已核对"
+        (self.r / "build.md").write_text(
+            "C-1 PASS retry left one row\nCHECKS PASS tests.log" + structure, encoding="utf8")
 
     def gate(self, rc, verb="check"):
-        p = sp.run(
-            [sys.executable, "-B", str(SCRIPT), verb, str(self.p), str(self.r)],
-            capture_output=True, encoding="utf-8", env=self.env,
-        )
-        self.assertEqual(p.returncode, rc, (p.stdout, p.stderr))
-        return (p.stderr if rc == 3 else p.stdout).strip()
+        args = [str(SCRIPT), verb, str(self.p), str(self.r)]
+        if (self.p / ".git").exists():
+            # Exercise the real CLI and Windows paths with a Git working tree.
+            p = sp.run([sys.executable, "-B", *args], capture_output=True,
+                       encoding="utf-8", env=self.env)
+            code, out, err = p.returncode, p.stdout, p.stderr
+        else:
+            stdout, stderr = StringIO(), StringIO()
+            with patch.object(sys, "argv", args), redirect_stdout(stdout), redirect_stderr(stderr):
+                code = gate.cli()
+            out, err = stdout.getvalue(), stderr.getvalue()
+        self.assertEqual(code, rc, (out, err))
+        return (err if rc == 3 else out).strip()
 
     def seal(self):
         self.gate(0, "freeze")
@@ -61,12 +77,25 @@ class Gate(unittest.TestCase):
         )
         d.update(kw)
         md, js = ("final.md", "final.json") if final else ("review.md", "verdict.json")
+        if final:
+            report += "\n核对 原始要求和旧问题均已逐项对照"
         (self.r / md).write_text(report, encoding="utf-8")
         (self.r / js).write_text(json.dumps(d))
 
-    def ready(self, **kw):
+    def ready(self, stages=True, **kw):
         self.verdict(**kw)
         self.assertEqual(self.gate(4), "READY")
+        if stages:
+            self.expect()
+            self.observe()
+
+    def expect(self):
+        (self.r / "expect.md").write_text("预期 重启重发同一请求只完成一次", encoding="utf8")
+        self.gate(0, "expect")
+
+    def observe(self):
+        (self.r / "observe.md").write_text("风险 重发两次只有一行\n结构 一个入口判重", encoding="utf8")
+        self.gate(0, "observe")
 
     def accept(self, **kw):
         self.ready(**kw)
@@ -75,6 +104,133 @@ class Gate(unittest.TestCase):
 
     def test_design_before_build(self):
         self.gate(3, "seal")
+
+    def test_self_tests_need_all_combinations_and_complete_checks(self):
+        plan = self.r / "design.md"
+        plan.write_text("ARCH NONE\nspec")
+        self.assertIn("C-", self.gate(3, "freeze"))
+        plan.write_text("ARCH NONE\nC-1 retry\nC-2 0/900/1000 with a second order")
+        self.gate(0, "freeze")
+        self.gate(3, "snapshot")
+        for line in ("C-2 FAIL wrong amount", "C-2 PASS", "C-2 SKIP no data"):
+            (self.r / "build.md").write_text("C-1 PASS retry\n" + line + "\nCHECKS PASS suite")
+            self.gate(3, "seal")
+        body = "C-1 PASS retry\nC-2 PASS second order fee 7 in all cases"
+        (self.r / "build.md").write_text(body)
+        self.gate(0, "snapshot")
+        self.gate(3, "seal")
+        (self.r / "build.md").write_text(body + "\nCHECKS PASS suite")
+        self.candidate_id = self.gate(0, "seal")
+        self.accept()
+
+    def test_parallel_checks_cannot_sign_a_changed_source(self):
+        self.gate(0, "freeze")
+        self.gate(0, "snapshot")
+        (self.p / "app").write_text("different")
+        self.gate(3, "snapshot")
+        self.assertIn("变化", self.gate(3, "seal"))
+
+    def test_parallel_observation_survives_rebuild(self):
+        self.gate(0, "freeze")
+        self.gate(0, "snapshot")
+        (self.r / "early.md").write_text("F-1 second item missing")
+        (self.r / "block.md").write_text("candidate changed before full suite completed")
+        (self.p / "app").write_text("fixed")
+        self.new(2)
+        self.seal()
+        self.verdict()
+        self.assertIn("F-1", self.gate(3))
+        self.accept(closed={"F-1": "checked both orders"})
+
+    def test_no_premature_expectations_or_receipt(self):
+        self.seal()
+        self.verdict()
+        path = self.r / "expect.md"
+        path.write_text("premature")
+        self.gate(3)
+        path.unlink()
+        self.ready()
+        self.verdict(final=True)
+        (self.r / "delivery.json").write_text("{}")
+        self.assertIn("交付", self.gate(3))
+        self.assertFalse((self.r / "final.sha256").exists())
+
+    def test_technical_change_cannot_reuse_old_approval(self):
+        self.gate(0, "freeze")
+        (self.r / "block.md").write_text("NEEDS_DESIGN missing restore path")
+        self.new(2)
+        plan = self.r / "design.md"
+        plan.write_text(plan.read_text() + "\nnew recovery")
+        self.assertIn("原样", self.gate(3, "freeze"))
+        plan.write_text(plan.read_text() + "\nT-1 reuse original receipt")
+        self.assertIn("技术", self.gate(3, "freeze"))
+        approval = self.r / "design-review.md"
+        approval.write_text(approval.read_text() + "\nT-1 restore verified")
+        self.gate(0, "freeze")
+        self.assertIn("结构复核", self.gate(3, "seal"))
+        build = self.r / "build.md"
+        build.write_text(build.read_text() + "\n结构复核 复用同一份原件", encoding="utf8")
+        self.candidate_id = self.gate(0, "seal")
+        self.accept()
+
+    def test_no_technical_credit_for_missing_final_or_delivery_evidence(self):
+        self.charter.write_text(self.charter.read_text() + "\nFA-1 independent replay\nD-1 PR\nS-1 desktop")
+        self.seal()
+        product = {"AC-1": "ok", "AC-2": "ok", "P-1": "owner"}
+        final = dict(product, **{"FA-1": "independent replay matched"})
+        self.verdict(verified=final)
+        self.gate(3)
+        self.ready(verified=product)
+        self.gate(3, "delivery")
+        self.verdict(final=True, verified=product)
+        self.gate(3)
+        self.verdict(final=True, verified=dict(final, **{"D-1": "later"}))
+        self.gate(3)
+        self.verdict(final=True, verified=final)
+        self.gate(0)
+        self.assertIn("D-1", self.gate(2, "delivery"))
+        path = self.r / "delivery.json"
+        def receipt(candidate, verified):
+            path.write_text(json.dumps(dict(candidate=candidate, verified=verified)))
+        receipt("old", {"D-1": "pushed"})
+        self.gate(3, "delivery")
+        receipt(self.candidate_id, {"D-1": "pushed"})
+        self.assertIn("S-1", self.gate(2, "delivery"))
+        receipt(self.candidate_id, {"D-1": "pushed", "S-1": "restored"})
+        self.assertEqual(self.gate(0, "delivery"), "DELIVERED")
+        (self.p / "app").write_text("changed")
+        self.gate(3, "delivery")
+
+    def test_staged_acceptance_does_not_allow_backfilling(self):
+        self.seal()
+        self.gate(3, "expect")
+        self.ready(stages=False)
+        self.gate(3, "observe")
+        self.verdict(final=True)
+        self.gate(3)
+        self.gate(3, "expect")
+
+    def test_independent_observations_locked_before_comparison(self):
+        self.seal()
+        self.ready(stages=False)
+        self.expect()
+        (self.r / "observe.md").write_text("风险 replayed", encoding="utf8")
+        self.assertIn("结构", self.gate(3, "observe"))
+        self.observe()
+        self.verdict(final=True)
+        (self.r / "final.md").write_text("pass")
+        self.gate(3)
+        self.verdict(final=True)
+        self.gate(0)
+        for name in ("expect.md", "observe.md", "expect.sha256", "observe.sha256"):
+            path = self.r / name
+            orig = path.read_bytes()
+            path.write_bytes(orig + b"changed")
+            self.gate(3)
+            path.write_bytes(orig)
+        self.assertEqual(self.gate(0, "delivery"), "DELIVERED")
+
+    def test_design_rejection_blocks_freeze(self):
         for decision in ["BLOCKED\nno spec", "DESIGN_OK", "CHANGES_REQUIRED\nambiguous"]:
             (self.r / "design-review.md").write_text(decision)
             self.gate(3, "freeze")

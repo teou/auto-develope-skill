@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+from typing import NamedTuple
 
 
 def require(test, message):
@@ -51,7 +52,7 @@ def sources(project):
     return sorted(items)
 
 
-def fingerprint(project, folder, history):
+def source_hash(project):
     digest = hashlib.sha256()
     paths = sources(project)
     require(paths, "候选项目为空")
@@ -72,17 +73,24 @@ def fingerprint(project, folder, history):
                     file_hash.update(chunk)
             content = file_hash.digest()
         add(digest, name, str(mode).encode() + b"/" + content)
+    return digest.hexdigest()
+
+
+def fingerprint(source, folder, history):
+    digest = hashlib.sha256()
+    add(digest, "source", source.encode())
     add(digest, "round", folder.name.encode())
-    rulings = folder.parent / "decisions.md"
-    if rulings.exists():
-        add(digest, rulings.name, rulings.read_bytes())
+    for path in (folder.parent / "decisions.md", folder / "early.md"):
+        if path.exists():
+            add(digest, path.name, path.read_bytes())
     for path in (folder.parent / "request.md", folder.parent / "charter.md",
                  folder / "design.md", folder / "design-review.md", folder / "build.md"):
         read(path)
         add(digest, path.name, path.read_bytes())
     add(digest, "design.sha256", (folder / "design.sha256").read_bytes())
     for old in history:
-        for name in ("design.sha256", "candidate.txt", "review.sha256", "final.sha256", "block.md"):
+        for name in ("design.sha256", "candidate.txt", "review.sha256", "final.sha256",
+                     "expect.sha256", "observe.sha256", "early.md", "block.md"):
             if (old / name).is_file():
                 add(digest, old.name + "/" + name, (old / name).read_bytes())
         for path in retained(old, "review.md") + retained(old, "final.md"):
@@ -204,6 +212,13 @@ def architecture(folder, history):
             re.fullmatch(r"ARCH (?:NONE|A-[1-9][0-9]*(?: A-[1-9][0-9]*)*)", proposal[0]),
             "设计首行须声明 ARCH NONE 或 ARCH A-1 等重要决定")
     require(approval[1] == proposal[0], "架构师和设计评审人的重要决定清单不一致")
+    technical = ids(read(design), "T", design)
+    require(technical == ids(read(review_path), "T", review_path),
+            "技术设计调整 T 必须由设计评审人逐项复核")
+    require(ids(read(design), "C", design), "设计缺少可验证的关键对照 C-数字")
+    if history and read(history[-1] / "design.md") != read(design):
+        require(read(history[-1] / review_path.name) != read(review_path),
+                "设计已经变化，不能原样沿用旧设计评审")
     keys = [] if proposal[0] == "ARCH NONE" else proposal[0].split()[1:]
     require(len(keys) == len(set(keys)), "重要决定编号重复")
     ledger = folder / "architecture_decisions.md"
@@ -224,6 +239,13 @@ def architecture(folder, history):
     return design_hash(folder)
 
 
+class Scope(NamedTuple):
+    product: set
+    acceptance: set
+    delivery: set
+    site: set
+
+
 def scope(folder, freeze):
     root = folder.parent
     charter = root / "charter.md"
@@ -241,7 +263,27 @@ def scope(folder, freeze):
     else:
         require(stamp.exists() and read(stamp) == current,
                 "未固定目标或需求、验收标准已变。请核对 freeze 记录和变更授权")
-    return required | principles, current
+    return Scope(required | principles, ids(goals, "FA", charter),
+                 ids(goals, "D", charter), ids(goals, "S", charter)), current
+
+
+def section(text, label, path):
+    require(any(line.startswith(label + " ") and line[len(label):].strip()
+                for line in text.splitlines()), f"{path.name} 缺少 {label} 及依据")
+
+
+def self_tests(folder, complete):
+    design = folder / "design.md"
+    build = folder / "build.md"
+    text = read(build)
+    cases = ids(read(design), "C", design)
+    require(ids(text, "C", build) == cases, "自测与设计的关键对照 C 编号不一致")
+    for key in cases:
+        section(text, key + " PASS", build)
+    if complete:
+        section(text, "CHECKS PASS", build)
+        if ids(read(design), "T", design) or read(design).splitlines()[0] != "ARCH NONE":
+            section(text, "结构复核", build)
 
 
 def retained(folder, name):
@@ -256,12 +298,41 @@ def recover(files, known):
             known.update(ids(draft, prefix, path))
 
 
-def review(folder, known, required, final, current):
+def checkpoint(folder, step, create=False):
+    """Preserve independent expectations before exposing more material."""
+    path = folder / (step + ".md")
+    stamp = path.with_suffix(".sha256")
+    if step == "expect":
+        prior = folder / "review.sha256"
+        labels = ("预期",)
+    else:
+        checkpoint(folder, "expect")
+        prior = folder / "expect.sha256"
+        labels = ("风险", "结构")
+    require(path.exists() and prior.exists(), f"请先完成 {step} 阶段")
+    body = read(path)
+    for label in labels:
+        section(body, label, path)
+    signature = digest_files(folder, [folder / "candidate.txt", prior, path])
+    if create:
+        require(not any((folder / n).exists() for n in ("final.md", "final.json", "final.sha256"))
+                and (step != "expect" or not (folder / "observe.md").exists()),
+                "后续材料已存在，不能倒补独立记录")
+        write_once(stamp, signature)
+    require(stamp.exists() and read(stamp) == signature, f"{step} 未核对或独立记录已变化")
+
+
+def review(folder, known, scope, final, current):
     name = "final.md" if final else "review.md"
     report = folder / name
     verdict = folder / ("final.json" if final else "verdict.json")
     stamp = report.with_suffix(".sha256")
     drafts = retained(folder, name)
+    required = scope.product
+    if final:
+        checkpoint(folder, "observe")
+        section(read(report), "核对", report)
+        required = required | scope.acceptance
     recover(drafts, known)
     data = json.loads(read(verdict), object_pairs_hook=unique)
     require(isinstance(data, dict) and set(data) == {
@@ -289,7 +360,7 @@ def review(folder, known, required, final, current):
     require(closed == expected,
             f"历史问题或缺口遗漏、重复或关闭编号无效，核对 {sorted(closed ^ expected)}")
     verified = set(data["verified"])
-    require(verified <= required, "出现目标外的验收或原则编号")
+    require(verified <= required, "verified 包含其他阶段或目标外的编号")
     require(type(data["complete"]) is bool and evidence(data["independent"]),
             "缺少检查完成情况或独立验证记录")
     decision = data["decision"]
@@ -304,7 +375,7 @@ def review(folder, known, required, final, current):
     # Lock the actual review separately, since it does not exist at seal time.
     paths = [report, verdict] + drafts
     if final:
-        paths.append(folder / "review.sha256")
+        paths.extend([folder / "review.sha256", folder / "observe.sha256"])
     signature = digest_files(folder, paths)
     if current and not stamp.exists():
         write_once(stamp, signature)
@@ -316,8 +387,14 @@ def review(folder, known, required, final, current):
 
 def outcome(folder, known, required, current):
     """Carry all prior findings, including drafts from interrupted reviews."""
+    early = folder / "early.md"
+    if early.exists():
+        recover([early], known)
     started = any((folder / n).exists() for n in ("review.md", "verdict.json", "review.sha256"))
     final = any((folder / n).exists() for n in ("final.md", "final.json", "final.sha256"))
+    if not (folder / "review.sha256").exists():
+        require(not any((folder / n).exists() for n in ("expect.md", "observe.md")),
+                "须在普通评审核对通过后才开始独立验收")
     decision, active = None, {}
     if started:
         if final:
@@ -325,8 +402,12 @@ def outcome(folder, known, required, current):
         decision, active = review(folder, known, required, False, current)
     else:
         recover(retained(folder, "review.md"), known)
-    if final or retained(folder, "final.md"):
+    if final or retained(folder, "final.md") or (folder / "expect.sha256").exists():
         require(decision == "READY", "普通评审尚未通过，不能进行最终验收")
+    if not final:
+        for step in ("expect", "observe"):
+            if (folder / (step + ".sha256")).exists():
+                checkpoint(folder, step)
     if final:
         decision, active = review(folder, known, required, True, current)
     else:
@@ -336,6 +417,26 @@ def outcome(folder, known, required, current):
     elif decision in (None, "READY"):
         read(folder / "block.md")
     return decision, active
+
+
+def delivery(folder, scope):
+    """Report outstanding user-requested actions without triggering them."""
+    path = folder / "delivery.json"
+    verified = {}
+    if path.exists():
+        record = json.loads(read(path), object_pairs_hook=unique)
+        require(isinstance(record, dict) and set(record) == {"candidate", "verified"}
+                and record["candidate"] == read(folder / "candidate.txt"),
+                "交付回执字段或版本不一致")
+        verified = record["verified"]
+        require(isinstance(verified, dict) and all(map(evidence, verified.values()))
+                and set(verified) <= scope.delivery | scope.site, "交付或现场证据编号、内容有误")
+    missing = (scope.delivery | scope.site) - set(verified)
+    if missing:
+        print("BLOCKED 尚未完成", *sorted(missing))
+        return 2
+    print("DELIVERED")
+    return 0
 
 
 def normalized(value):
@@ -407,7 +508,8 @@ def check_history(history, folder, required):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["freeze", "seal", "check"])
+    parser.add_argument("action", choices=["freeze", "snapshot", "seal", "check",
+                                          "expect", "observe", "delivery"])
     parser.add_argument("project", type=Path)
     parser.add_argument("round", type=Path)
     args = parser.parse_args()
@@ -429,18 +531,47 @@ def main():
         return 0
     require(design_stamp.exists() and read(design_stamp) == design_hash,
             "未完成开发前核对或设计、评审、用户决定已变。请先核实并按轮次执行 freeze")
-    fingerprint_now = fingerprint(project, folder, history)
     seal = folder / "candidate.txt"
+    snapshot = folder / "source.sha256"
+    source = source_hash(project)
+    if args.action == "snapshot":
+        require(not seal.exists(), "评审已开始，不能补做快照")
+        self_tests(folder, complete=False)
+        write_once(snapshot, source)
+        print(source)
+        return 0
+    if snapshot.exists():
+        require(read(snapshot) == source, "提前核对的代码已变化，须保留原记录并重新验证")
+    self_tests(folder, complete=True)
+    fingerprint_now = fingerprint(source, folder, history)
     if args.action == "seal":
         require(not any((folder / n).exists() for n in (
             "review.md", "verdict.json", "review.sha256", "final.md", "final.json",
-            "final.sha256")) and not retained(folder, "review.md") and not retained(folder, "final.md"),
+            "final.sha256", "expect.md", "observe.md", "expect.sha256", "observe.sha256",
+            "delivery.json")) and not retained(folder, "review.md") and not retained(folder, "final.md"),
             "评审已经开始，不能补签")
         write_once(seal, fingerprint_now)
         print(fingerprint_now)
         return 0
     require(read(seal) == fingerprint_now, "候选内容或交接材料已变化，必须重验")
+    if (folder / "delivery.json").exists():
+        require((folder / "final.sha256").exists(), "最终验收前不能预填交付回执")
+    if args.action != "check":
+        require((folder / "review.sha256").exists(), "须先执行 check 核对普通评审")
+        if args.action == "delivery":
+            require((folder / "final.sha256").exists(), "交付前须取得最终 PASS")
+        else:
+            require(not any((folder / n).exists() for n in ("final.md", "final.json", "final.sha256")),
+                    "不能在最终裁决后补做独立记录")
     decision, active = outcome(folder, known, required, True)
+    if args.action in ("expect", "observe"):
+        require(decision == "READY", "普通评审尚未通过")
+        checkpoint(folder, args.action, create=True)
+        print(args.action.upper())
+        return 0
+    if args.action == "delivery":
+        require(decision == "PASS", "交付前须取得最终 PASS")
+        return delivery(folder, required)
     if active:
         rework.record(folder, decision, active)
         if rework.due:
@@ -449,9 +580,13 @@ def main():
     return {"PASS": 0, "CHANGES_REQUIRED": 1, "BLOCKED": 2, "READY": 4}[decision]
 
 
-if __name__ == "__main__":
+def cli():
     try:
-        sys.exit(main())
+        return main()
     except (OSError, ValueError, subprocess.CalledProcessError) as err:
         print("INVALID", err, file=sys.stderr)
-        sys.exit(3)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
