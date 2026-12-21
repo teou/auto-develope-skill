@@ -85,3 +85,7 @@ flowchart TD
 ```bash
 python -B -m unittest discover -s tests -v
 ```
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE（MITNC-1.0）许可证](LICENSE)。将 `skills/dev-triad` 复制到其他项目时，请同时将根目录的 `LICENSE` 复制到目标 `dev-triad` 目录，随技能保留许可证全文和版权声明。
